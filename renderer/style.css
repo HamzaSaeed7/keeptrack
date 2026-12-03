@@ -387,6 +387,16 @@ nav * { -webkit-app-region: no-drag; }
   padding: 0 6px;
 }
 
+/* Movie watch time: "0:45:12 / 2:06:26" */
+.prog-time {
+  font-family: 'DM Mono', monospace;
+  font-size: 13px;
+  font-weight: 500;
+  color: #fff;
+  white-space: nowrap;
+}
+.prog-total { color: var(--muted); }
+
 /* Progress bar */
 .progress-bar-wrap {
   height: 2px;

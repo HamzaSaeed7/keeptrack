@@ -46,6 +46,21 @@ function initDb() {
     db.exec('UPDATE shows SET rating = rating * 2');
     db.pragma('user_version = 1');
   }
+
+  // One-time cleanup of titles saved by the old filename cleaner
+  // ("Street Fighter 10Bit 1 -NeoNoir" → "Street Fighter").
+  if (db.pragma('user_version', { simple: true }) < 2) {
+    const { cleanStoredName } = require('./renderer/filename-parser');
+    const rename = db.prepare('UPDATE shows SET name = ?, original_name = ? WHERE id = ?');
+    db.transaction(() => {
+      for (const row of db.prepare('SELECT id, name, original_name FROM shows').all()) {
+        const name = cleanStoredName(row.name);
+        const originalName = cleanStoredName(row.original_name);
+        if (name !== row.name || originalName !== row.original_name) rename.run(name, originalName, row.id);
+      }
+    })();
+    db.pragma('user_version = 2');
+  }
 }
 
 // ── IPC Handlers ─────────────────────────────────────────────────────────────
@@ -154,7 +169,10 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      // VLC is polled from this page; keep its timers at full speed while the
+      // window sits hidden in the tray (Chromium otherwise slows them to ~1/min).
+      backgroundThrottling: false
     }
   });
 

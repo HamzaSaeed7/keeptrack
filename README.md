@@ -7,7 +7,7 @@ A desktop app to track your TV shows and movies.
 ## Features
 
 - **Track shows & movies** — season, episode, watch time, rating, status
-- **VLC integration** — auto-creates and updates cards when you play media
+- **VLC integration** — auto-creates and updates cards when you play media, with clean titles parsed from release filenames (`Street.Fighter.2026.1080p.WEBRip.x265-NeoNoir.mkv` → *Street Fighter*) and movie progress synced to the video's real length
 - **TMDB integration** — auto-fetches posters and episode/runtime metadata
 - **Progress bars** — episodes watched vs total, or time watched vs runtime
 - **System tray** — minimizes to tray, keeps running in the background
@@ -26,6 +26,7 @@ A desktop app to track your TV shows and movies.
 ```bash
 npm install
 npm start
+npm test     # filename parser tests
 ```
 
 ### Build Portable EXE

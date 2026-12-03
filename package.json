@@ -1,10 +1,11 @@
 {
   "name": "keeptrack",
-  "version": "1.0.0",
+  "version": "1.0.5",
   "description": "Track your TV shows and movies",
   "main": "main.js",
   "scripts": {
     "start": "set ELECTRON_RUN_AS_NODE=&& node_modules\\electron\\dist\\electron.exe .",
+    "test": "node --test \"test/**/*.test.js\"",
     "make-icons": "node scripts/make-icons.js",
     "build": "npm run make-icons && electron-builder --win --x64"
   },

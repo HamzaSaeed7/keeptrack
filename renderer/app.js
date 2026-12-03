@@ -22,6 +22,7 @@ const fSeconds      = document.getElementById('f-seconds');
 const fTotalEp      = document.getElementById('f-total-ep');
 const fTotalHours   = document.getElementById('f-total-hours');
 const fTotalMinutes = document.getElementById('f-total-minutes');
+const fTotalSeconds = document.getElementById('f-total-seconds');
 const fRating       = document.getElementById('f-rating');
 const fDesc         = document.getElementById('f-desc');
 const fReleaseDate  = document.getElementById('f-release-date');
@@ -87,121 +88,120 @@ document.getElementById('settings-save').addEventListener('click', () => {
 });
 
 // ── VLC Integration ───────────────────────────────────────────────────────
-let vlcConnected  = false;
-let vlcNowPlaying = null;
+const { parseFilename, normalizeTitle } = window.FilenameParser;
+
+let vlcConnected   = false;
+let vlcNowPlaying  = null;
 let vlcCurrentTime = null;
-let lastAutoFile  = null;
+let vlcLength      = null;
+let lastAutoFile   = null;
 
-function parseFilename(filename) {
-  const base = filename.replace(/\.[^.]+$/, '');              // strip extension
-  const clean = base
-    .replace(/\[.*?\]/g, '')                                  // strip [tags]
-    .replace(/\((?!\d{4}\))[^)]*\)/g, '')                    // strip (tags) but keep (2024)
-    .replace(/\s+/g, ' ').trim();
-  let m = clean.match(/^(.+?)[.\s_-]+[Ss](\d{1,2})[Ee](\d{1,3})/);
-  if (m) return { name: cleanTitle(m[1]), season: parseInt(m[2]), episode: parseInt(m[3]) };
-  m = clean.match(/^(.+?)[.\s_-]+(\d{1,2})x(\d{1,3})/i);
-  if (m) return { name: cleanTitle(m[1]), season: parseInt(m[2]), episode: parseInt(m[3]) };
-  // Anime-style: "Title - 13", "Title - 013", "One Piece - 1089", en/em dashes, "v2" re-releases
-  m = clean.match(/^(.+?)\s*[-–—]\s*(\d{1,4})(?:v\d+)?\s*$/);
-  if (m && !/^(19|20)\d{2}$/.test(m[2])) return { name: cleanTitle(m[1]), season: 1, episode: parseInt(m[2]) };
-  // "Title Episode 13" / "Title Ep 13"
-  m = clean.match(/^(.+?)[.\s_-]+(?:Episode|Ep)\s?(\d{1,4})\b/i);
-  if (m && !/^(19|20)\d{2}$/.test(m[2])) return { name: cleanTitle(m[1]), season: 1, episode: parseInt(m[2]) };
-  return { name: cleanTitle(clean), season: null, episode: null };
+// Finds the card a playing file belongs to. Titles must match exactly (ignoring
+// case and punctuation), so a wishlisted "Alien" never picks up "Alien Romulus".
+function findExistingEntry(parsed) {
+  const key = normalizeTitle(parsed.name);
+  if (!key) return null;
+  const isEpisode = parsed.episode !== null;
+  const keysOf = e => [e.name, e.original_name].map(normalizeTitle).filter(Boolean);
+  // Several cards can share a title: prefer the right type, then one being watched.
+  const rank = e => (e.type === (isEpisode ? 'show' : 'movie') ? 2 : 0) + (e.status === 'watching' ? 1 : 0);
+  const best = list => list.reduce((top, e) => (!top || rank(e) > rank(top) ? e : top), null);
+
+  const exact = entries.filter(e => keysOf(e).includes(key));
+  if (exact.length || !isEpisode) return best(exact);
+  // Episodes also accept a whole-word prefix either way ("Re Zero" ↔ "Re Zero kara
+  // Hajimeru…"), since show cards are often saved under a shorter name than the files.
+  return best(entries.filter(e => e.type === 'show' &&
+    keysOf(e).some(k => key.startsWith(k + ' ') || k.startsWith(key + ' '))));
 }
 
-function cleanTitle(raw) {
-  return raw
-    .replace(/[._]/g, ' ')
-    // strip standalone year (1900–2099)
-    .replace(/\b(19|20)\d{2}\b/g, '')
-    // strip release flags
-    .replace(/\b(REMASTERED|REPACK|PROPER|EXTENDED|THEATRICAL|DIRECTORS\.?CUT|UNRATED|RETAIL|LIMITED|REMUX)\b/gi, '')
-    // strip resolution / source / codec / audio tags
-    .replace(/\b(4K|2160p|1080p|1080i|720p|480p|576p|HDR10?|DV|DOLBY|VISION|IMAX)\b/gi, '')
-    .replace(/\b(BluRay|BDRip|BRRip|WEBRip|WEB-DL|WEB|DVDRip|DVD|HDTV|AMZN|DSNP|NF|HULU|ATVP)\b/gi, '')
-    .replace(/\b(HEVC|x265|x264|AVC|H\.?264|H\.?265|AV1|XviD|DivX)\b/gi, '')
-    .replace(/\b(AAC|AC3|DTS|DD[257]\.\d|Atmos|TrueHD|FLAC|MP3|[257]\.1|2\.0)\b/gi, '')
-    // strip remaining all-caps tokens 2+ chars (scene group names like BONE, YTS, etc.)
-    .replace(/\b[A-Z][A-Z0-9]{1,}\b/g, '')
-    .replace(/\s+/g, ' ').trim()
-    // title-case result
-    .replace(/\b\w/g, c => c.toUpperCase());
+function replaceEntry(updated) {
+  const idx = entries.findIndex(e => e.id === updated.id);
+  if (idx !== -1) entries[idx] = updated;
+  return updated;
 }
 
-function findExistingEntry(parsedName) {
-  const lower = parsedName.toLowerCase();
-  return entries.find(e => {
-    const n = e.name.toLowerCase();
-    const orig = (e.original_name || '').toLowerCase();
-    return n === lower || lower.includes(n) || n.includes(lower)
-        || (orig && (orig === lower || lower.includes(orig) || orig.includes(lower)));
-  }) || null;
-}
-
-async function handleNowPlaying(filename, vlcTime) {
-  if (!filename) return;
-
-  const parsed   = parseFilename(filename);
-  const existing = findExistingEntry(parsed.name);
+async function handleNowPlaying(filename, vlcTime, length) {
+  const parsed    = parseFilename(filename);
+  const existing  = findExistingEntry(parsed);
+  const isEpisode = parsed.episode !== null;
 
   if (existing) {
-    if (existing.type === 'show' && parsed.season !== null) {
+    if (existing.type === 'show' && isEpisode) {
       // Only update episode when the file changes
       if (filename === lastAutoFile) return;
       lastAutoFile = filename;
-      const updated = await window.api.updateEntry({
-        ...existing, season: parsed.season, episode: parsed.episode
-      });
-      const idx = entries.findIndex(e => e.id === existing.id);
-      if (idx !== -1) entries[idx] = updated;
+      // Files like "Title - 05" carry no season: keep the card's
+      const season = parsed.season ?? existing.season;
+      replaceEntry(await window.api.updateEntry({ ...existing, season, episode: parsed.episode }));
       render();
-      showToast(`Updated "${existing.name}" → S${String(parsed.season).padStart(2,'0')}E${String(parsed.episode).padStart(2,'0')}`);
-
+      showToast(`Updated "${existing.name}" → S${String(season).padStart(2,'0')}E${String(parsed.episode).padStart(2,'0')}`);
     } else if (existing.type === 'movie' && vlcTime != null) {
-      // Update watch time whenever VLC position changes by more than 30s
-      if (Math.abs((existing.watch_time || 0) - vlcTime) < 30) return;
-      const updated = await window.api.updateEntry({ ...existing, watch_time: Math.floor(vlcTime) });
-      const idx = entries.findIndex(e => e.id === existing.id);
-      if (idx !== -1) entries[idx] = updated;
-      existing.watch_time = Math.floor(vlcTime);
-      // Update the time display in the card directly
-      const timeEl = document.querySelector(`.card[data-id="${existing.id}"] .prog-val`);
-      if (timeEl) timeEl.textContent = formatTime(Math.floor(vlcTime));
-      // Update progress bar if total duration is known
-      const progFill = document.querySelector(`.card[data-id="${existing.id}"] .progress-bar-fill`);
-      if (progFill && existing.total > 0) {
-        progFill.style.width = Math.min(100, (Math.floor(vlcTime) / existing.total) * 100) + '%';
-      }
+      await syncMovieProgress(existing, filename, vlcTime, length);
     }
-  } else {
-    // Only create a new card when we first see this file
-    if (filename === lastAutoFile) return;
-    lastAutoFile = filename;
-    const isShow = parsed.season !== null;
-    const entryType = isShow ? 'show' : 'movie';
-    const newEntry = await window.api.addEntry({
-      name: parsed.name, original_name: parsed.name, type: entryType,
-      season: parsed.season || 1, episode: parsed.episode || 0,
-      watch_time: isShow ? 0 : Math.floor(vlcTime || 0),
-      rating: 0, description: '', poster_path: '', status: 'watching', total: 0, release_date: null
-    });
-    const posterUrl = await fetchTMDBPoster(parsed.name, entryType);
-    if (posterUrl) {
-      const posterPath = await window.api.downloadPoster(posterUrl, newEntry.id);
-      if (posterPath) {
-        const withPoster = await window.api.updateEntry({ ...newEntry, poster_path: posterPath });
-        entries.unshift(withPoster);
-        render();
-        showToast(`Added "${parsed.name}" from VLC`);
-        return;
-      }
-    }
-    entries.unshift(newEntry);
-    render();
-    showToast(`Added "${parsed.name}" from VLC`);
+    return;
   }
+
+  // Only create a new card when we first see this file
+  if (filename === lastAutoFile) return;
+  lastAutoFile = filename;
+  const entryType  = isEpisode ? 'show' : 'movie';
+  const season     = parsed.season ?? 1;
+  const fileLength = length > 0 ? Math.round(length) : 0;
+  // A movie's total is the file's own length; TMDB's runtime only if VLC doesn't know it
+  const [total, posterUrl] = await Promise.all([
+    isEpisode ? 0 : (fileLength || fetchTMDBMeta(parsed.name, 'movie', season, parsed.year)),
+    fetchTMDBPoster(parsed.name, entryType, parsed.year),
+  ]);
+  let entry = await window.api.addEntry({
+    name: parsed.name, original_name: parsed.name, type: entryType,
+    season, episode: parsed.episode ?? 0,
+    watch_time: isEpisode ? 0 : Math.floor(vlcTime || 0),
+    rating: 0, description: '', poster_path: '', status: 'watching', total, release_date: null
+  });
+  if (posterUrl) {
+    try {
+      const posterPath = await window.api.downloadPoster(posterUrl, entry.id);
+      if (posterPath) entry = await window.api.updateEntry({ ...entry, poster_path: posterPath });
+    } catch {}  // a missing poster shouldn't lose the card
+  }
+  entries.unshift(entry);
+  render();
+  showToast(`Added "${parsed.name}" from VLC`);
+}
+
+// ── Movie playback progress ─────────────────────────────────────────────────
+// The card mirrors VLC's position and the file's length on every poll. The DB is
+// written when the position has moved PERSIST_STEP seconds, when the length is new,
+// and once more when playback stops, so it lags VLC by one poll at most.
+const PERSIST_STEP = 30;
+let playback = null;   // { id, file, savedTime }: the movie playing in VLC right now
+
+async function syncMovieProgress(entry, filename, vlcTime, length) {
+  if (playback?.id !== entry.id) {
+    await flushPlayback();
+    playback = { id: entry.id, file: filename, savedTime: entry.watch_time || 0 };
+  }
+  const time  = Math.floor(vlcTime);
+  const total = length > 0 ? Math.round(length) : (entry.total || 0);
+  const lengthChanged = total !== (entry.total || 0);
+  entry.watch_time = time;
+  entry.total = total;
+  const card = cardList.querySelector(`.card[data-id="${entry.id}"]`);
+  if (card) paintMovieProgress(card, entry);
+
+  if (lengthChanged || Math.abs(time - playback.savedTime) >= PERSIST_STEP) {
+    playback.savedTime = time;
+    replaceEntry(await window.api.updateEntry({ ...entry }));
+  }
+}
+
+async function flushPlayback() {
+  if (!playback) return;
+  const { id, savedTime } = playback;
+  playback = null;
+  const entry = entries.find(e => e.id === id);
+  if (entry && entry.watch_time !== savedTime) replaceEntry(await window.api.updateEntry({ ...entry }));
 }
 
 async function pollVLC() {
@@ -221,19 +221,16 @@ async function pollVLC() {
     const isActive = data.state === 'playing' || data.state === 'paused';
     vlcNowPlaying  = (isActive && filename) ? filename : null;
     vlcCurrentTime = isActive ? (data.time || 0) : null;
+    vlcLength      = isActive ? (data.length || 0) : null;   // seconds; 0/-1 when unknown
   } catch {
-    vlcConnected  = false;
-    vlcNowPlaying = null;
+    vlcConnected   = false;
+    vlcNowPlaying  = null;
     vlcCurrentTime = null;
+    vlcLength      = null;
   }
   updateVLCStatus();
-  if (vlcNowPlaying) handleNowPlaying(vlcNowPlaying, vlcCurrentTime);
-}
-
-function matchedShow(filename) {
-  if (!filename) return null;
-  const lower = filename.toLowerCase();
-  return entries.find(e => lower.includes(e.name.toLowerCase())) || null;
+  if (playback && playback.file !== vlcNowPlaying) await flushPlayback();
+  if (vlcNowPlaying) handleNowPlaying(vlcNowPlaying, vlcCurrentTime, vlcLength);
 }
 
 function updateVLCStatus() {
@@ -251,9 +248,10 @@ function updateVLCStatus() {
     badge.title = 'Connected — nothing playing';
     return;
   }
-  const match = matchedShow(vlcNowPlaying);
+  const parsed = parseFilename(vlcNowPlaying);
+  const match = findExistingEntry(parsed);
   badge.className = 'vlc-badge playing';
-  label.textContent = match ? match.name : vlcNowPlaying.replace(/\.[^.]+$/, '');
+  label.textContent = match ? match.name : parsed.name;
   badge.title = vlcNowPlaying;
 }
 
@@ -419,16 +417,11 @@ function buildCard(entry) {
       }
     }));
   } else {
+    // Filled in by paintMovieProgress(), which also runs live while VLC plays
     const timeItem = document.createElement('div');
     timeItem.className = 'prog-item';
-    const timeLbl = document.createElement('span');
-    timeLbl.className = 'prog-label';
-    timeLbl.textContent = 'Watched';
-    const timeVal = document.createElement('span');
-    timeVal.className = 'prog-val';
-    timeVal.style.fontSize = '13px';
-    timeVal.textContent = formatTime(entry.watch_time);
-    timeItem.append(timeLbl, timeVal);
+    timeItem.innerHTML = '<span class="prog-label">Watched</span>'
+      + '<span class="prog-time"><span class="prog-watched"></span><span class="prog-total"></span></span>';
     progress.appendChild(timeItem);
   }
 
@@ -443,10 +436,6 @@ function buildCard(entry) {
       progressBarFill.style.width = entry.total > 0
         ? Math.min(100, (entry.episode / entry.total) * 100) + '%'
         : episodeProgress(entry.episode) + '%';
-    } else {
-      progressBarFill.style.width = entry.total > 0
-        ? Math.min(100, (entry.watch_time / entry.total) * 100) + '%'
-        : (entry.status === 'finished' ? '100%' : '0%');
     }
     barWrap.appendChild(progressBarFill);
   }
@@ -497,7 +486,22 @@ function buildCard(entry) {
   if (barWrap) body.append(header, progress, barWrap, footer);
   else         body.append(header, progress, footer);
   card.append(poster, body);
+  if (entry.type === 'movie') paintMovieProgress(card, entry);
   return card;
+}
+
+// "Watched 0:45:12 / 2:06:26" plus the bar, from watch_time against the file's length
+function paintMovieProgress(card, entry) {
+  const watched = card.querySelector('.prog-watched');
+  const total   = card.querySelector('.prog-total');
+  const fill    = card.querySelector('.progress-bar-fill');
+  if (watched) watched.textContent = formatTime(entry.watch_time);
+  if (total)   total.textContent   = entry.total > 0 ? ` / ${formatTime(entry.total)}` : '';
+  if (fill) {
+    fill.style.width = (entry.total > 0
+      ? Math.min(100, (entry.watch_time / entry.total) * 100)
+      : (entry.status === 'finished' ? 100 : 0)) + '%';
+  }
 }
 
 // ── Progress counter ──────────────────────────────────────────────────────
@@ -609,6 +613,7 @@ function resetForm() {
   fSeconds.value      = 0;
   fTotalHours.value   = 0;
   fTotalMinutes.value = 0;
+  fTotalSeconds.value = 0;
   fRating.value       = 0;
   ratingDisplay.textContent = '0.0';
   fDesc.value    = '';
@@ -641,6 +646,7 @@ function populateForm(entry) {
     const tot = entry.total || 0;
     fTotalHours.value   = Math.floor(tot / 3600);
     fTotalMinutes.value = Math.floor((tot % 3600) / 60);
+    fTotalSeconds.value = tot % 60;
   }
   if (entry.poster_path) {
     window.api.getPosterData(entry.poster_path).then(dataUrl => {
@@ -697,51 +703,56 @@ fRating.addEventListener('input', () => {
   ratingDisplay.textContent = Number(fRating.value).toFixed(1);
 });
 
-// ── TMDB Auto Poster ──────────────────────────────────────────────────────
-async function fetchTMDBPoster(name, type) {
-  if (!settings.tmdbApiKey) return null;
+// ── TMDB lookups ──────────────────────────────────────────────────────────
+// Poster and runtime share one search (cached per title), so both describe the
+// same result. The release year, when known, picks the right film among remakes
+// ("Street Fighter" 2026 vs 1994); with no hit for that year it searches without.
+const tmdbSearches = new Map();
+
+function tmdbSearch(name, type, year) {
+  if (!settings.tmdbApiKey || !name) return Promise.resolve(null);
+  const key = [settings.tmdbApiKey, type, name.toLowerCase(), year || ''].join('|');
+  if (!tmdbSearches.has(key)) {
+    tmdbSearches.set(key, runTmdbSearch(name, type, year).then(hit => {
+      if (!hit) tmdbSearches.delete(key);   // only remember hits
+      return hit;
+    }));
+  }
+  return tmdbSearches.get(key);
+}
+
+async function runTmdbSearch(name, type, year) {
+  const kind = type === 'show' ? 'tv' : 'movie';
+  const search = async withYear => {
+    const params = new URLSearchParams({ api_key: settings.tmdbApiKey, query: name });
+    if (withYear) params.set(kind === 'tv' ? 'first_air_date_year' : 'year', year);
+    const resp = await fetch(`https://api.themoviedb.org/3/search/${kind}?${params}`);
+    return resp.ok ? ((await resp.json()).results || []) : [];
+  };
   try {
-    const endpoint = type === 'show' ? 'search/tv' : 'search/movie';
-    const resp = await fetch(
-      `https://api.themoviedb.org/3/${endpoint}?api_key=${settings.tmdbApiKey}&query=${encodeURIComponent(name)}`
-    );
-    const data = await resp.json();
-    const first = (data.results || []).find(r => r.poster_path);
-    return first ? `https://image.tmdb.org/t/p/w500${first.poster_path}` : null;
+    let results = year ? await search(true) : [];
+    if (!results.length) results = await search(false);
+    return results[0] || null;
   } catch {
     return null;
   }
 }
 
-// ── TMDB Metadata Fetch ───────────────────────────────────────────────────
-async function fetchTMDBMeta(name, type, season) {
-  if (!settings.tmdbApiKey) return 0;
+async function fetchTMDBPoster(name, type, year) {
+  const hit = await tmdbSearch(name, type, year);
+  return hit?.poster_path ? `https://image.tmdb.org/t/p/w500${hit.poster_path}` : null;
+}
+
+// Season episode count for shows, runtime in seconds for movies; 0 if unknown
+async function fetchTMDBMeta(name, type, season, year) {
+  const hit = await tmdbSearch(name, type, year);
+  if (!hit) return 0;
   try {
-    if (type === 'show') {
-      const searchResp = await fetch(
-        `https://api.themoviedb.org/3/search/tv?api_key=${settings.tmdbApiKey}&query=${encodeURIComponent(name)}`
-      );
-      const searchData = await searchResp.json();
-      const show = searchData.results?.[0];
-      if (!show) return 0;
-      const seasonResp = await fetch(
-        `https://api.themoviedb.org/3/tv/${show.id}/season/${season}?api_key=${settings.tmdbApiKey}`
-      );
-      const seasonData = await seasonResp.json();
-      return seasonData.episodes?.length || 0;
-    } else {
-      const searchResp = await fetch(
-        `https://api.themoviedb.org/3/search/movie?api_key=${settings.tmdbApiKey}&query=${encodeURIComponent(name)}`
-      );
-      const searchData = await searchResp.json();
-      const movie = searchData.results?.[0];
-      if (!movie) return 0;
-      const movieResp = await fetch(
-        `https://api.themoviedb.org/3/movie/${movie.id}?api_key=${settings.tmdbApiKey}`
-      );
-      const movieData = await movieResp.json();
-      return (movieData.runtime || 0) * 60;
-    }
+    const path = type === 'show' ? `tv/${hit.id}/season/${season}` : `movie/${hit.id}`;
+    const resp = await fetch(`https://api.themoviedb.org/3/${path}?api_key=${encodeURIComponent(settings.tmdbApiKey)}`);
+    if (!resp.ok) return 0;
+    const data = await resp.json();
+    return type === 'show' ? (data.episodes?.length || 0) : (data.runtime || 0) * 60;
   } catch {
     return 0;
   }
@@ -840,7 +851,8 @@ async function saveEntry() {
     watchTime = h * 3600 + m * 60 + s;
     const th = parseInt(fTotalHours.value)   || 0;
     const tm = parseInt(fTotalMinutes.value) || 0;
-    formTotal = th * 3600 + tm * 60;
+    const ts = parseInt(fTotalSeconds.value) || 0;
+    formTotal = th * 3600 + tm * 60 + ts;
   }
 
   if (editingId !== null) {
